@@ -1,4 +1,4 @@
-  <!DOCTYPE html>
+   <!DOCTYPE html>
 <html lang="es-CO">
 <head>
     <meta charset="UTF-8">
@@ -570,6 +570,15 @@
         return due.getUTCFullYear() === year && due.getUTCMonth() + 1 === month;
     };
 
+    // Período contable del cobro: pertenece al mes de la cuota cancelada,
+    // no necesariamente al día/mes en que el dinero fue recibido.
+    // Se conserva paymentDate para la fecha real de recepción y trazabilidad.
+    const getPaymentAccountingDate = (payment, installments = []) => {
+        if (!payment) return null;
+        const installment = (installments || []).find(i => i && i.id === payment.installmentId);
+        return installment?.dueDate || payment.periodDate || payment.paymentDate || payment.createdAt || null;
+    };
+
     const getStatusLabel = (s) => ({
         paid: 'Pagada',
         pending: 'Pendiente',
@@ -1091,8 +1100,9 @@
             const ed = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
 
             const periodPayments = payments.filter(p => {
-                if (!p || !p.paymentDate) return false;
-                const d = new Date(p.paymentDate);
+                const accountingDate = getPaymentAccountingDate(p, installments);
+                if (!accountingDate) return false;
+                const d = parseLocalDate(accountingDate);
                 return d >= sd && d <= ed;
             });
 
@@ -1135,7 +1145,10 @@
                 paymentsCount: periodPayments.length,
                 clientsCount: Object.keys(paymentsByClient).length,
                 paymentsByClient,
-                payments: periodPayments.sort((a, b) => new Date(a.paymentDate) - new Date(b.paymentDate))
+                payments: periodPayments.sort((a, b) =>
+                    parseLocalDate(getPaymentAccountingDate(a, installments)) -
+                    parseLocalDate(getPaymentAccountingDate(b, installments))
+                )
             };
         }
 
@@ -1154,8 +1167,9 @@
             );
 
             const periodPayments = (payments || []).filter(p => {
-                if (!p || !p.paymentDate) return false;
-                const d = parseLocalDate(p.paymentDate);
+                const accountingDate = getPaymentAccountingDate(p, installments);
+                if (!accountingDate) return false;
+                const d = parseLocalDate(accountingDate);
                 return d >= monthStart && d <= monthEnd;
             });
 
@@ -1226,11 +1240,12 @@
             };
         }
 
-        static getAvailablePeriods(payments) {
+        static getAvailablePeriods(payments, installments = []) {
             const periods = new Set();
-            for (const p of payments) {
-                if (!p || !p.paymentDate) continue;
-                const d = new Date(p.paymentDate);
+            for (const p of payments || []) {
+                const accountingDate = getPaymentAccountingDate(p, installments);
+                if (!accountingDate) continue;
+                const d = parseLocalDate(accountingDate);
                 if (isNaN(d.getTime())) continue;
                 periods.add(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
             }
@@ -1565,6 +1580,9 @@
                 return d >= period.start && d <= period.end;
             };
 
+            const inPaymentPeriod = (payment) =>
+                inPeriod(getPaymentAccountingDate(payment, installments));
+
             const aporteRecords = capitalMovements.filter(m =>
                 m.type === 'initial' || m.type === 'income'
             );
@@ -1613,7 +1631,7 @@
                 interesCobradoTotal += int;
                 moraCobradaTotal += mor;
 
-                if (inPeriod(p.paymentDate)) {
+                if (inPaymentPeriod(p)) {
                     const client = clients.find(c => c.id === p.clientId);
                     capitalRecuperadoPeriodo.push({
                         paymentId: p.id,
@@ -1749,7 +1767,7 @@
             if (period) {
                 let intPeriodo = 0, moraPeriodo = 0, gastPeriodo = 0;
                 for (const p of payments) {
-                    if (inPeriod(p.paymentDate)) {
+                    if (inPaymentPeriod(p)) {
                         const bd = p.breakdown || {};
                         intPeriodo += normalizeMoney(bd.interest || 0);
                         moraPeriodo += normalizeMoney(bd.mora || 0);
@@ -1771,7 +1789,7 @@
             if (period) {
                 let entradas = 0, salidas = 0;
                 for (const p of payments) {
-                    if (inPeriod(p.paymentDate)) entradas += normalizeMoney(p.amount || 0);
+                    if (inPaymentPeriod(p)) entradas += normalizeMoney(p.amount || 0);
                 }
                 for (const e of expenses) {
                     if (inPeriod(e.date)) salidas += normalizeMoney(e.amount || 0);
@@ -2566,16 +2584,16 @@
 
         CollectionHistoryEngine.reconcilePeriods = async (userId, payments) => {
             try {
-                const periods = CollectionHistoryEngine.getAvailablePeriods(payments);
+                const allLoans = await db.loans.where({ userId }).toArray();
+                const allInstallments = [];
+                for (const loan of allLoans) {
+                    const insts = await db.installments.where({ loanId: loan.id }).toArray();
+                    allInstallments.push(...insts);
+                }
+                const allClients = await db.clients.where({ userId }).toArray();
+                const periods = CollectionHistoryEngine.getAvailablePeriods(payments, allInstallments);
                 for (const period of periods) {
                     const [year, month] = period.split('-').map(Number);
-                    const allLoans = await db.loans.where({ userId }).toArray();
-                    const allInstallments = [];
-                    for (const loan of allLoans) {
-                        const insts = await db.installments.where({ loanId: loan.id }).toArray();
-                        allInstallments.push(...insts);
-                    }
-                    const allClients = await db.clients.where({ userId }).toArray();
 
                     const summary = CollectionHistoryEngine.getPeriodSummary(
                         payments, allInstallments, allLoans, allClients, year, month
@@ -3928,6 +3946,8 @@
                         installmentId: installment.id,
                         amount: result.receivedAmount,
                         paymentDate: result.date,
+                        // El período de cobro sigue a la cuota, aunque se pague después.
+                        periodDate: installment.dueDate,
                         method: result.method,
                         note: result.note || `Cobro cuota ${installment.number}`,
                         breakdown: paymentResult.breakdown,
@@ -5838,7 +5858,7 @@
     // ============================================================
 
     const NetProfitDetailModal = ({ isOpen, onClose }) => {
-        const { payments, expenses, lostDebts, recoveryMovements, lossCompensations, refreshKey } = useApp();
+        const { payments, installments, expenses, lostDebts, recoveryMovements, lossCompensations, refreshKey } = useApp();
         const [period, setPeriod] = useState('month');
         const [customStart, setCustomStart] = useState(formatDateLocal(todayLocal()));
         const [customEnd, setCustomEnd] = useState(formatDateLocal(todayLocal()));
@@ -5878,7 +5898,9 @@
             }
 
             const periodPayments = payments.filter(p => {
-                const d = new Date(p.paymentDate);
+                const accountingDate = getPaymentAccountingDate(p, installments);
+                if (!accountingDate) return false;
+                const d = parseLocalDate(accountingDate);
                 return d >= startDate && d <= endDate;
             });
 
