@@ -1,4 +1,4 @@
-   <!DOCTYPE html>
+  <!DOCTYPE html>
 <html lang="es-CO">
 <head>
     <meta charset="UTF-8">
@@ -505,7 +505,9 @@
 
     const todayLocal = () => {
         const now = new Date();
-        return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0, 0));
+        // La fecha del negocio es la fecha local del dispositivo (Colombia),
+        // no la fecha UTC, que puede cambiar al día siguiente por la noche.
+        return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0));
     };
 
     const formatDate = (d) => {
@@ -1878,9 +1880,9 @@
 
         static buildPeriod(key, customStart, customEnd) {
             const now = new Date();
-            const y = now.getUTCFullYear();
-            const m = now.getUTCMonth();
-            const d = now.getUTCDate();
+            const y = now.getFullYear();
+            const m = now.getMonth();
+            const d = now.getDate();
 
             const mk = (yy, mm, dd, hh = 0, mi = 0, ss = 0, ms = 0) =>
                 new Date(Date.UTC(yy, mm, dd, hh, mi, ss, ms));
@@ -1889,7 +1891,7 @@
                 case 'today':
                     return { start: mk(y, m, d, 0, 0, 0, 0), end: mk(y, m, d, 23, 59, 59, 999) };
                 case 'week': {
-                    const dow = now.getUTCDay() || 7;
+                    const dow = now.getDay() || 7;
                     return {
                         start: mk(y, m, d - dow + 1, 0, 0, 0, 0),
                         end: mk(y, m, d, 23, 59, 59, 999)
@@ -5866,7 +5868,7 @@
         const metrics = useMemo(() => {
             if (!isOpen) return null;
 
-            const now = new Date();
+            const now = todayLocal();
             let startDate, endDate;
 
             switch (period) {
@@ -6374,9 +6376,9 @@
         }, [clients, loans, installments, payments, expenses, capitalMovements,
             lostDebts, recoveryMovements, lossCompensations, refreshKey]);
 
-        const now = new Date();
-        const currentYear = now.getUTCFullYear();
-        const currentMonth = now.getUTCMonth() + 1;
+        const currentDate = todayLocal();
+        const currentYear = currentDate.getUTCFullYear();
+        const currentMonth = currentDate.getUTCMonth() + 1;
 
         const currentPeriodSummary = useMemo(() => {
             return CollectionHistoryEngine.getPeriodSummary(
@@ -8940,7 +8942,7 @@
     const CollectionProgressPage = ({ onNavigate, onBack }) => {
         const { payments, installments, loans, clients, loading, refreshKey } = useApp();
 
-        const now = new Date();
+        const now = todayLocal();
         const [selectedYear, setSelectedYear] = useState(now.getUTCFullYear());
         const [selectedMonth, setSelectedMonth] = useState(now.getUTCMonth() + 1);
         const [expandedClientId, setExpandedClientId] = useState(null);
@@ -9446,7 +9448,7 @@
             Array.isArray(expenses) ? expenses.filter(e => e && typeof e === 'object') : []
         , [expenses]);
 
-        const now = new Date();
+        const now = todayLocal();
         const thisMonth = safeExpenses.filter(e => {
             if (!e.date) return false;
             const d = new Date(e.date);
