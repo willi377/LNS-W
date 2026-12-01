@@ -1,4 +1,4 @@
-  <!DOCTYPE html>
+    <!DOCTYPE html>
 <html lang="es-CO">
 <head>
     <meta charset="UTF-8">
@@ -505,8 +505,6 @@
 
     const todayLocal = () => {
         const now = new Date();
-        // La fecha del negocio es la fecha local del dispositivo (Colombia),
-        // no la fecha UTC, que puede cambiar al día siguiente por la noche.
         return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0));
     };
 
@@ -590,7 +588,8 @@
         finished: 'Finalizado',
         cancelled: 'Cancelado',
         lost: 'Deuda perdida',
-        recovered: 'Recuperado'
+        recovered: 'Recuperado',
+        renewed: 'Renovado'
     }[s] || s);
 
     const getSafeInitial = (fullName) => {
@@ -7521,7 +7520,8 @@
                                     <span className={`badge ${
                                         loan.status === 'overdue' ? 'badge-danger' :
                                         loan.status === 'lost' ? 'badge-loss' :
-                                        loan.status === 'finished' ? 'badge-info' : 'badge-success'
+                                        loan.status === 'finished' ? 'badge-info' :
+                                        loan.status === 'renewed' ? 'badge-neutral' : 'badge-success'
                                     }`}>
                                         {getStatusLabel(loan.status)}
                                     </span>
@@ -7533,6 +7533,12 @@
                                 <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
                                     {formatCurrency(loanPaid)} / {formatCurrency(loanTotal)}
                                 </div>
+                                {(loan.status === 'active' || loan.status === 'overdue') && (
+                                    <button className="btn btn-warning btn-xs" style={{ marginTop: '10px', width: '100%' }}
+                                        onClick={(e) => { e.stopPropagation(); onNavigate('renewLoan', loan.id); }}>
+                                        Renovar / unificar saldo
+                                    </button>
+                                )}
                             </div>
                         );
                     })
@@ -7595,7 +7601,7 @@
                 </div>
 
                 <div style={{ display: 'flex', gap: '6px', marginBottom: '14px', overflow: 'auto' }}>
-                    {['all', 'active', 'overdue', 'finished', 'lost', 'cancelled'].map(f => (
+                    {['all', 'active', 'overdue', 'finished', 'renewed', 'lost', 'cancelled'].map(f => (
                         <button key={f} onClick={() => setFilter(f)} className="btn btn-ghost btn-sm"
                             style={{
                                 background: filter === f ? 'rgba(99,102,241,0.15)' : 'transparent',
@@ -7605,6 +7611,7 @@
                                 f === 'active' ? 'Activos' :
                                 f === 'overdue' ? 'Vencidos' :
                                 f === 'finished' ? 'Finalizados' :
+                                f === 'renewed' ? 'Renovados' :
                                 f === 'lost' ? 'Perdidos' : 'Cancelados'}
                         </button>
                     ))}
@@ -7644,6 +7651,7 @@
                                         l.status === 'overdue' ? 'badge-danger' :
                                         l.status === 'lost' ? 'badge-loss' :
                                         l.status === 'finished' ? 'badge-info' :
+                                        l.status === 'renewed' ? 'badge-neutral' :
                                         l.status === 'cancelled' ? 'badge-neutral' :
                                         'badge-success'
                                     }`}>
@@ -7924,6 +7932,158 @@
     // ============================================================
     // 19.5 COMPONENT: EDIT LOAN PAGE
     // ============================================================
+
+    const RenewLoanPage = ({ id, onNavigate, onBack }) => {
+        const { loans, installments, clients, refreshAllData, addToast, user } = useApp();
+        const sourceLoan = (loans || []).find(l => l && l.id === parseInt(id));
+        const client = sourceLoan ? (clients || []).find(c => c.id === sourceLoan.clientId) : null;
+        const pendingInstallments = (installments || [])
+            .filter(i => i.loanId === sourceLoan?.id && i.status !== 'paid' && i.status !== 'cancelled')
+            .sort((a, b) => a.number - b.number);
+        const pendingBalance = normalizeMoney(pendingInstallments.reduce((sum, i) => {
+            const remaining = getInstallmentPendingAmount(i);
+            const mora = normalizeMoney(MoraEngine.calculateMoraRemaining(i));
+            return sum + remaining + mora;
+        }, 0));
+        const [form, setForm] = useState({
+            newCash: '',
+            interestType: 'on_principal',
+            interestRate: sourceLoan?.interestRate?.toString() || '20',
+            installmentsCount: sourceLoan?.installmentsCount?.toString() || '5',
+            frequency: sourceLoan?.frequency || 'monthly',
+            startDate: formatDateLocal(todayLocal()),
+            dueDateType: sourceLoan?.dueDateType || 'fixed_day',
+            moraType: sourceLoan?.moraType || 'percentage_daily',
+            moraRate: sourceLoan?.moraRate?.toString() || '0.5'
+        });
+        const [saving, setSaving] = useState(false);
+        const uf = (field, value) => setForm(prev => ({ ...prev, [field]: value }));
+        const newCash = normalizeMoney(parseFloat(form.newCash) || 0);
+        const newPrincipal = normalizeMoney(pendingBalance + newCash);
+
+        if (!sourceLoan || !client) {
+            return <div style={{ padding: '40px', textAlign: 'center' }}>Préstamo o cliente no encontrado.</div>;
+        }
+        if (sourceLoan.status === 'renewed' || sourceLoan.status === 'finished' || sourceLoan.status === 'cancelled') {
+            return (
+                <div style={{ padding: '20px', paddingBottom: '120px' }}>
+                    <button onClick={onBack} className="back-btn"><IconSVG.ArrowLeft /> Volver</button>
+                    <div className="glass-card disabled" style={{ padding: '22px', textAlign: 'center' }}>
+                        Este préstamo no tiene saldo disponible para renovar.
+                    </div>
+                </div>
+            );
+        }
+
+        const handleRenew = async () => {
+            if (pendingBalance <= 0) { addToast('Este préstamo no tiene saldo pendiente para unificar.', 'error'); return; }
+            if (newCash <= 0) { addToast('Ingresa el dinero nuevo que recibirá el cliente.', 'error'); return; }
+            const rate = parseFloat(form.interestRate);
+            const count = parseInt(form.installmentsCount);
+            const moraRate = parseFloat(form.moraRate);
+            if (!isFinite(rate) || rate < 0 || rate > 1000 || !isFinite(count) || count < 1 || count > 120 || !isFinite(moraRate) || moraRate < 0) {
+                addToast('Revisa tasa, número de cuotas y mora.', 'error'); return;
+            }
+            if (!form.startDate) { addToast('La fecha de inicio es obligatoria.', 'error'); return; }
+            let interestResult, scheduleDates;
+            try {
+                interestResult = InterestEngine.calculate({ principal: newPrincipal, rate, count, type: form.interestType });
+                scheduleDates = ScheduleEngine.generate({ startDate: form.startDate, frequency: form.frequency, count, dueDateType: form.dueDateType });
+            } catch (err) { addToast(err.message || 'No se pudo calcular la renovación.', 'error'); return; }
+            const total = normalizeMoney(interestResult.totalRepayment);
+            const oldId = sourceLoan.id;
+            const now = new Date().toISOString();
+            const newLoanNumber = `LW-${Date.now().toString(36).toUpperCase()}`;
+            const newLoan = {
+                userId: user.id, clientId: client.id, loanNumber: newLoanNumber,
+                principal: newPrincipal, interestType: form.interestType, interestRate: normalizeMoney(rate),
+                installmentsCount: count, frequency: form.frequency, startDate: form.startDate,
+                dueDateType: form.dueDateType, moraType: form.moraType, moraRate: normalizeMoney(moraRate),
+                status: 'active', totalRepayment: total, totalPaid: 0, currentBalance: total, progress: 0,
+                renewedFromLoanId: oldId, refinancedAmount: pendingBalance, newCashAmount: newCash,
+                renewalType: 'saldo_pendiente_mas_dinero_nuevo', createdAt: now, updatedAt: now
+            };
+            const rows = scheduleDates.map((date, index) => ({
+                loanId: null, number: index + 1,
+                startDate: index === 0 ? form.startDate : formatDateLocal(scheduleDates[index - 1]),
+                dueDate: formatDateLocal(date), principal: interestResult.details[index].principal,
+                interest: interestResult.details[index].interest, totalAmount: interestResult.details[index].total,
+                paidAmount: 0, remainingAmount: interestResult.details[index].total,
+                moraDays: 0, moraAmount: 0, moraPaid: 0, moraRemaining: 0, status: 'pending'
+            }));
+            setSaving(true);
+            try {
+                await initDatabase();
+                let newLoanId;
+                await db.transaction('rw', db.loans, db.installments, db.capitalMovements, db.auditLog, async () => {
+                    newLoanId = await db.loans.add(newLoan);
+                    await db.installments.bulkAdd(rows.map(row => ({ ...row, loanId: newLoanId })));
+                    // Solo el dinero nuevo sale de caja; el saldo anterior se traslada contablemente.
+                    await db.capitalMovements.add({
+                        userId: user.id, type: 'loan', amount: newCash, date: form.startDate,
+                        description: `Dinero nuevo renovación ${newLoanNumber} - ${client.fullName}`,
+                        referenceType: 'loan', referenceId: newLoanId, createdAt: now
+                    });
+                    await db.loans.update(oldId, {
+                        status: 'renewed', renewedToLoanId: newLoanId, renewedAt: now,
+                        refinancedIntoAmount: pendingBalance, updatedAt: now
+                    });
+                    // Las cuotas no pagadas quedan canceladas en el préstamo histórico porque su saldo fue trasladado.
+                    await db.installments.bulkPut(pendingInstallments.map(i => ({
+                        ...i, status: 'cancelled', remainingAmount: 0, moraRemaining: 0,
+                        transferredToLoanId: newLoanId, transferredAt: now
+                    })));
+                    await db.auditLog.add({
+                        userId: user.id, timestamp: now, entityType: 'loan', entityId: newLoanId,
+                        action: 'loan_renewed',
+                        description: `Renovación de préstamo ${sourceLoan.loanNumber || oldId}`,
+                        after: JSON.stringify({ oldLoanId: oldId, newLoanId, pendingBalance, newCash, newPrincipal, totalRepayment: total })
+                    });
+                });
+                await refreshAllData();
+                addToast('Préstamo renovado y saldo unificado correctamente.', 'success');
+                onNavigate('loanDetail', newLoanId);
+            } catch (err) {
+                console.error('[RENEW LOAN ERROR]', err);
+                addToast('No se pudo renovar: ' + (err.message || 'error inesperado'), 'error');
+            } finally { setSaving(false); }
+        };
+
+        return (
+            <div style={{ padding: '20px', paddingBottom: '120px' }}>
+                <button onClick={onBack} className="back-btn"><IconSVG.ArrowLeft /> Volver</button>
+                <div style={{ fontSize: '24px', fontWeight: '700', marginBottom: '4px' }}>Renovar / unificar préstamo</div>
+                <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '16px' }}>{client.fullName} · Préstamo #{sourceLoan.loanNumber || sourceLoan.id}</div>
+                <div className="glass-card disabled" style={{ padding: '16px', marginBottom: '14px', borderColor: 'rgba(245,158,11,0.25)' }}>
+                    <div className="financial-detail-row"><span>Saldo pendiente que se traslada</span><strong style={{ color: 'var(--warning)' }}>{formatCurrency(pendingBalance)}</strong></div>
+                    <div className="financial-detail-row"><span>Dinero nuevo para el cliente</span><strong style={{ color: 'var(--success)' }}>{formatCurrency(newCash)}</strong></div>
+                    <div className="financial-detail-row total"><span>Nuevo capital unificado</span><strong style={{ color: 'var(--accent-light)' }}>{formatCurrency(newPrincipal)}</strong></div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px' }}>Las cuotas ya pagadas no se modifican. Solo se traslada el saldo pendiente.</div>
+                </div>
+                <div className="glass-card disabled" style={{ padding: '18px', display: 'flex', flexDirection: 'column', gap: '11px' }}>
+                    <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Dinero nuevo que recibirá el cliente *</label><input type="number" value={form.newCash} onChange={e => uf('newCash', e.target.value)} className="glass-input" placeholder="Ej: 500000" /></div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                        <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Tasa (%)</label><input type="number" value={form.interestRate} onChange={e => uf('interestRate', e.target.value)} className="glass-input" /></div>
+                        <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Número de cuotas</label><input type="number" value={form.installmentsCount} onChange={e => uf('installmentsCount', e.target.value)} className="glass-input" /></div>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                        <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Frecuencia</label><select value={form.frequency} onChange={e => uf('frequency', e.target.value)} className="glass-input"><option value="daily">Diaria</option><option value="weekly">Semanal</option><option value="biweekly">Quincenal</option><option value="monthly">Mensual</option></select></div>
+                        <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Fecha inicio</label><input type="date" value={form.startDate} onChange={e => uf('startDate', e.target.value)} className="glass-input" /></div>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                        <select value={form.moraType} onChange={e => uf('moraType', e.target.value)} className="glass-input"><option value="percentage_daily">% diario</option><option value="percentage_weekly">% semanal</option><option value="percentage_monthly">% mensual</option><option value="fixed_daily">Fijo/día</option><option value="fixed_period">Fijo/período</option></select>
+                        <input type="number" value={form.moraRate} onChange={e => uf('moraRate', e.target.value)} className="glass-input" placeholder="Tasa mora" step="0.01" />
+                    </div>
+                    <button className="btn btn-warning" style={{ width: '100%', marginTop: '5px' }} onClick={handleRenew} disabled={saving || newCash <= 0}>{saving ? <span className="spinner" style={{ width: '18px', height: '18px' }} /> : 'Confirmar renovación'}</button>
+                </div>
+            </div>
+        );
+    };
+
+    // ============================================================
+    // 19.6 COMPONENT: EDIT LOAN PAGE
+    // ============================================================
+
 
     const EditLoanPage = ({ id, onNavigate, onBack }) => {
         const { loans, clients, refreshAllData, addToast, user } = useApp();
@@ -8468,6 +8628,11 @@
                                 <button className="btn btn-ghost btn-sm" onClick={() => onNavigate('editLoan', loan.id)}>
                                     <IconSVG.Edit3 /> Editar
                                 </button>
+                                {(loan.status === 'active' || loan.status === 'overdue') && loan.currentBalance > 0 && (
+                                    <button className="btn btn-warning btn-sm" onClick={() => onNavigate('renewLoan', loan.id)}>
+                                        Renovar / unificar
+                                    </button>
+                                )}
                                 <button className="btn btn-loss btn-sm" onClick={() => setShowLostDebtModal(true)}>
                                     <IconSVG.Lost /> Marcar como perdida
                                 </button>
@@ -12079,7 +12244,7 @@
             // Actualizar estado
             setPage(p);
             setParams(a);
-            setShowFab(!['createLoan', 'editLoan', 'loanDetail', 'clientDetail', 'more',
+            setShowFab(!['createLoan', 'renewLoan', 'editLoan', 'loanDetail', 'clientDetail', 'more',
                 'expenses', 'simulator', 'notes', 'lostDebts', 'collectionProgress',
                 'moneyMap', 'intelligence', 'capitalContribution', 'reports'].includes(p));
 
@@ -12101,7 +12266,7 @@
 
             setPage(prev.page);
             setParams(prev.params);
-            setShowFab(!['createLoan', 'editLoan', 'loanDetail', 'clientDetail', 'more',
+            setShowFab(!['createLoan', 'renewLoan', 'editLoan', 'loanDetail', 'clientDetail', 'more',
                 'expenses', 'simulator', 'notes', 'lostDebts', 'collectionProgress',
                 'moneyMap', 'intelligence', 'capitalContribution', 'reports'].includes(prev.page));
 
@@ -12153,6 +12318,7 @@
                     case 'clients': return <ClientsPage onNavigate={navigate} onBack={goBack} />;
                     case 'clientDetail': return <ClientDetailPage id={params[0]} onNavigate={navigate} onBack={goBack} />;
                     case 'loans': return <LoansPage onNavigate={navigate} onBack={goBack} />;
+                    case 'renewLoan': return <RenewLoanPage id={params[0]} onNavigate={navigate} onBack={goBack} />;
                     case 'createLoan': return <CreateLoanPage preselectedClientId={params[0]} simulatorData={params[1]} onNavigate={navigate} onBack={goBack} />;
                     case 'editLoan': return <EditLoanPage id={params[0]} onNavigate={navigate} onBack={goBack} />;
                     case 'loanDetail': return <LoanDetailPage id={params[0]} focusInstallmentId={params[1]} onNavigate={navigate} onBack={goBack} />;
