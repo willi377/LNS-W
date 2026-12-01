@@ -1,4 +1,4 @@
-    <!DOCTYPE html>
+   <!DOCTYPE html>
 <html lang="es-CO">
 <head>
     <meta charset="UTF-8">
@@ -575,7 +575,10 @@
     // Se conserva paymentDate para la fecha real de recepción y trazabilidad.
     const getPaymentAccountingDate = (payment, installments = []) => {
         if (!payment) return null;
-        const installment = (installments || []).find(i => i && i.id === payment.installmentId);
+        // Los respaldos y versiones anteriores pueden guardar el ID como número
+        // o como texto. La cuota siempre tiene prioridad sobre paymentDate.
+        const paymentInstallmentId = payment.installmentId == null ? null : String(payment.installmentId);
+        const installment = (installments || []).find(i => i && i.id != null && String(i.id) === paymentInstallmentId);
         return installment?.dueDate || payment.periodDate || payment.paymentDate || payment.createdAt || null;
     };
 
@@ -3964,7 +3967,8 @@
                         userId: user.id,
                         type: 'payment',
                         amount: result.receivedAmount,
-                        date: result.date,
+                        date: installment.dueDate,
+                        realPaymentDate: result.date,
                         description: `Cobro cuota ${installment.number} - ${client.fullName}`,
                         referenceType: 'payment',
                         referenceId: paymentId,
@@ -4561,6 +4565,7 @@
                             installmentId: inst.id,
                             amount: dist.applied,
                             paymentDate: previewResult.date,
+                            periodDate: inst.dueDate,
                             method: previewResult.method,
                             note: previewResult.note || `Abono cuota ${inst.number}`,
                             breakdown: paymentResult.breakdown,
@@ -4576,7 +4581,8 @@
                             userId: user.id,
                             type: 'payment',
                             amount: dist.applied,
-                            date: previewResult.date,
+                            date: inst.dueDate,
+                            realPaymentDate: previewResult.date,
                             description: `Abono cuota ${inst.number} - ${client.fullName}`,
                             referenceType: 'payment',
                             referenceId: paymentId,
@@ -8487,6 +8493,15 @@
                 await initDatabase();
                 const loanInsts = await db.installments.where({ loanId: loan.id }).toArray();
                 const instIds = loanInsts.map(i => i.id);
+                // Si este préstamo nació de una renovación, guardamos el préstamo
+                // anterior para restaurarlo después de borrar el nuevo.
+                const previousLoan = loan.renewedFromLoanId
+                    ? await db.loans.get(loan.renewedFromLoanId)
+                    : null;
+                const transferredPreviousInstallments = previousLoan
+                    ? await db.installments.where({ loanId: previousLoan.id }).toArray()
+                        .then(rows => rows.filter(i => String(i.transferredToLoanId) === String(loan.id)))
+                    : [];
 
                 await db.transaction('rw', db.loans, db.installments, db.payments, db.capitalMovements, db.auditLog, db.lostDebts, db.recoveryMovements, db.lossCompensations, async () => {
                     if (instIds.length > 0) {
@@ -8515,6 +8530,41 @@
                     }
                     await db.auditLog.where({ entityType: 'loan', entityId: loan.id }).delete();
                     await db.loans.delete(loan.id);
+
+                    // Revertir una renovación eliminada: el préstamo anterior
+                    // vuelve a estar disponible para renovarse otra vez y sus
+                    // cuotas pendientes recuperan su estado original.
+                    if (previousLoan) {
+                        const restoredAt = new Date().toISOString();
+                        await db.loans.update(previousLoan.id, {
+                            status: previousLoan.status === 'overdue' ? 'overdue' : 'active',
+                            renewedToLoanId: null,
+                            renewedAt: null,
+                            refinancedIntoAmount: null,
+                            updatedAt: restoredAt
+                        });
+                        for (const oldInst of transferredPreviousInstallments) {
+                            const paid = normalizeMoney(oldInst.paidAmount || 0);
+                            const total = normalizeMoney(oldInst.totalAmount || 0);
+                            const moraPaid = normalizeMoney(oldInst.moraPaid || 0);
+                            const moraTotal = normalizeMoney(oldInst.moraAmount || 0);
+                            const remaining = normalizeMoney(Math.max(0, total - paid));
+                            const moraRemaining = normalizeMoney(Math.max(0, moraTotal - moraPaid));
+                            let restoredStatus = 'pending';
+                            if (remaining <= 0.01 && moraRemaining <= 0.01) restoredStatus = 'paid';
+                            else if (paid > 0 || moraPaid > 0) restoredStatus = 'partial';
+                            else if (MoraEngine.calculateMoraDays(oldInst.dueDate) > 0) restoredStatus = 'overdue';
+                            const restoredInst = { ...oldInst,
+                                status: restoredStatus,
+                                remainingAmount: remaining,
+                                moraRemaining,
+                                transferredToLoanId: null,
+                                transferredAt: null,
+                                updatedAt: restoredAt
+                            };
+                            await db.installments.put(restoredInst);
+                        }
+                    }
                 });
 
                 await cleanOrphanCapitalMovements(user.id);
@@ -11680,7 +11730,11 @@
             return { label, count: items.length, amount: normalizeMoney(items.reduce((sum,i) => sum + i._totalDue, 0)) };
         });
         const year = today.getUTCFullYear(), month = today.getUTCMonth();
-        const collectedThisMonth = normalizeMoney((payments || []).filter(p => { const d = new Date(p.paymentDate || p.createdAt); return !isNaN(d.getTime()) && d.getUTCFullYear() === year && d.getUTCMonth() === month; }).reduce((sum,p) => sum + normalizeMoney(p.amount || 0), 0));
+        const collectedThisMonth = normalizeMoney((payments || []).filter(p => {
+            const accountingDate = getPaymentAccountingDate(p, installments);
+            const d = accountingDate ? parseLocalDate(accountingDate) : null;
+            return d && d.getUTCFullYear() === year && d.getUTCMonth() === month;
+        }).reduce((sum,p) => sum + normalizeMoney(p.amount || 0), 0));
         const scheduledThisMonth = normalizeMoney((installments || []).filter(i => isInstallmentInMonth(i, year, month + 1) && i.status !== 'cancelled').reduce((sum,i) => sum + normalizeMoney(i.totalAmount || 0), 0));
         return {
             generatedAt: new Date().toISOString(), periodLabel: `${getMonthName(month + 1)} ${year}`,
@@ -11699,9 +11753,9 @@
                 const client = (clients || []).find(c => c.id === p.clientId);
                 const loan = (loans || []).find(l => l.id === p.loanId);
                 const inst = (installments || []).find(i => i.id === p.installmentId);
-                return { fecha: formatDateTime(p.paymentDate || p.createdAt), cliente: client?.fullName || '', prestamo: loan?.loanNumber || '', cuota: inst?.number || '', monto: p.amount || 0, capital: p.breakdown?.capital || 0, intereses: p.breakdown?.interest || 0, mora: p.breakdown?.mora || 0, metodo: p.method || '', comprobante: p.receiptNumber || '' };
+                return { fecha: formatDateTime(getPaymentAccountingDate(p, installments)), fechaPagoReal: formatDateTime(p.paymentDate || p.createdAt), cliente: client?.fullName || '', prestamo: loan?.loanNumber || '', cuota: inst?.number || '', monto: p.amount || 0, capital: p.breakdown?.capital || 0, intereses: p.breakdown?.interest || 0, mora: p.breakdown?.mora || 0, metodo: p.method || '', comprobante: p.receiptNumber || '' };
             });
-            downloadTextFile(`loansw-pagos-${formatDateLocal(todayLocal())}.csv`, '\ufeff' + buildCsv(['fecha','cliente','prestamo','cuota','monto','capital','intereses','mora','metodo','comprobante'], rows), 'text/csv;charset=utf-8');
+            downloadTextFile(`loansw-pagos-${formatDateLocal(todayLocal())}.csv`, '\ufeff' + buildCsv(['fecha','fechaPagoReal','cliente','prestamo','cuota','monto','capital','intereses','mora','metodo','comprobante'], rows), 'text/csv;charset=utf-8');
         },
         downloadPortfolioCsv(data) {
             const snap = buildReportSnapshot(data);
