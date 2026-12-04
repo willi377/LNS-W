@@ -1,4 +1,4 @@
-   <!DOCTYPE html>
+     <!DOCTYPE html>
 <html lang="es-CO">
 <head>
     <meta charset="UTF-8">
@@ -1975,6 +1975,59 @@
         }
     }
 
+    const MonthlyStudyEngine = {
+        analyze(data) {
+            const period = FinancialCore.buildPeriod('month');
+            const previousPeriod = FinancialCore.buildPeriod('lastMonth');
+            const current = FinancialCore.compute(data, period);
+            const previous = FinancialCore.compute(data, previousPeriod);
+            const all = FinancialCore.compute(data, null);
+            const movements = Array.isArray(data?.capitalMovements) ? data.capitalMovements : [];
+            const loansInPeriod = (p) => movements
+                .filter(m => m.type === 'loan' && m.date && new Date(m.date) >= p.start && new Date(m.date) <= p.end)
+                .reduce((sum, m) => sum + normalizeMoney(m.amount || 0), 0);
+            const currentLent = normalizeMoney(loansInPeriod(period));
+            const previousLent = normalizeMoney(loansInPeriod(previousPeriod));
+            const currentCollected = normalizeMoney(
+                current.capitalRecuperadoPeriodo.reduce((s, p) => s + p.amount, 0) +
+                current.interesCobradoPeriodo.reduce((s, p) => s + p.amount, 0)
+            );
+            const previousCollected = normalizeMoney(
+                previous.capitalRecuperadoPeriodo.reduce((s, p) => s + p.amount, 0) +
+                previous.interesCobradoPeriodo.reduce((s, p) => s + p.amount, 0)
+            );
+            const profit = normalizeMoney(current.utilidadPeriodo);
+            const previousProfit = normalizeMoney(previous.utilidadPeriodo);
+            const expenses = normalizeMoney(current.gastosPeriodo.reduce((s, e) => s + e.amount, 0));
+            const averageExpenses = expenses > 0 ? expenses : normalizeMoney(previous.gastosPeriodo.reduce((s, e) => s + e.amount, 0));
+            const reserveForOperations = normalizeMoney(averageExpenses * 2);
+            const reserveForLending = normalizeMoney(currentLent * 0.10);
+            const reserveForCollections = normalizeMoney(current.cobrosProgramadosPeriodo * 0.10);
+            const minimumReserve = normalizeMoney(Math.max(reserveForOperations, reserveForLending, reserveForCollections));
+            const profitAvailable = normalizeMoney(Math.max(0, profit * 0.50));
+            const cashAfterReserve = normalizeMoney(Math.max(0, all.cajaDisponible - minimumReserve));
+            let recommendedSpend = normalizeMoney(Math.min(profitAvailable, cashAfterReserve));
+            const riskReasons = [];
+            if (all.cajaDisponible < minimumReserve) { recommendedSpend = 0; riskReasons.push('La caja real está por debajo de la reserva mínima.'); }
+            if (all.perdidaPendiente > 0) { recommendedSpend = normalizeMoney(Math.min(recommendedSpend, profit * 0.25)); riskReasons.push('Hay pérdidas pendientes por recuperar.'); }
+            if (all.carteraVencidaTotal > 0) { recommendedSpend = normalizeMoney(Math.min(recommendedSpend, profit * 0.50)); riskReasons.push('Hay cartera vencida que requiere liquidez.'); }
+            if (profit <= 0) { recommendedSpend = 0; riskReasons.push('La utilidad realizada del mes no es positiva.'); }
+            const pctChange = (a, b) => b === 0 ? (a > 0 ? 100 : 0) : normalizeMoney(((a - b) / Math.abs(b)) * 100);
+            const label = (value, positiveText, negativeText) => value > 0.01 ? positiveText : value < -0.01 ? negativeText : 'igual';
+            return {
+                periodLabel: `${getMonthName(period.start.getUTCMonth() + 1)} ${period.start.getUTCFullYear()}`,
+                previousLabel: `${getMonthName(previousPeriod.start.getUTCMonth() + 1)} ${previousPeriod.start.getUTCFullYear()}`,
+                current, previous, all, currentLent, previousLent, currentCollected, previousCollected,
+                profit, previousProfit, expenses, minimumReserve, recommendedSpend,
+                cashAfterReserve, collectionRate: current.cobrosProgramadosPeriodo > 0 ? normalizeMoney((currentCollected / current.cobrosProgramadosPeriodo) * 100) : 0,
+                lendingChange: pctChange(currentLent, previousLent), profitChange: pctChange(profit, previousProfit),
+                lendingVerdict: label(currentLent - previousLent, 'prestaste más', 'prestaste menos'),
+                profitVerdict: label(profit - previousProfit, 'ganaste más', 'ganaste menos'),
+                riskReasons, riskLevel: riskReasons.length >= 2 || recommendedSpend <= 0 ? 'alto' : riskReasons.length === 1 ? 'medio' : 'controlado'
+            };
+        }
+    };
+
     class CashProjectionEngine {
         static calculateComplianceRate(clientId, loans, installments, payments) {
             const clientLoans = loans.filter(l => l.clientId === clientId);
@@ -3540,6 +3593,39 @@
             }
         };
 
+        const normalizeWhatsAppNumber = (value) => {
+            let digits = String(value || '').replace(/\D/g, '');
+            if (digits.length === 10 && digits.startsWith('3')) digits = '57' + digits;
+            return digits;
+        };
+
+        const getWhatsAppMessage = () => type === 'collection'
+            ? `Hola ${payload.clientName || 'cliente'}, te comparto el recordatorio de la cuota #${payload.installmentNumber} de tu préstamo ${payload.loanNumber || ''}. Valor pendiente: ${formatMoneyCanvas(normalizeMoney(payload.remainingAmount || 0) + normalizeMoney(payload.moraRemaining || 0))}. Vence: ${formatDate(payload.dueDate)}. Si ya realizaste el pago, por favor haz caso omiso.`
+            : `Hola ${payload.clientName || 'cliente'}, te comparto el comprobante de tu pago.`;
+
+        const handleWhatsApp = async () => {
+            if (!imageBlob) return;
+            const phone = normalizeWhatsAppNumber(payload.clientPhone);
+            if (!phone) {
+                addToast('Agrega primero el número de teléfono del cliente.', 'warning');
+                return;
+            }
+            const fileName = type === 'collection'
+                ? `recordatorio-cobro-${payload.installmentNumber}.png`
+                : `comprobante-pago-${String(payload.receiptNumber || 'pago').replace(/[^a-zA-Z0-9-]/g, '')}.png`;
+            // WhatsApp no permite adjuntar automáticamente un archivo local desde wa.me.
+            handleDownload();
+            const url = `https://wa.me/${phone}?text=${encodeURIComponent(getWhatsAppMessage())}`;
+            try {
+                const link = document.createElement('a');
+                link.href = url; link.target = '_blank'; link.rel = 'noopener';
+                document.body.appendChild(link); link.click(); document.body.removeChild(link);
+                addToast(`Imagen descargada. Adjunta ${fileName} en el chat de WhatsApp.`, 'success');
+            } catch (err) {
+                window.open(url, '_blank', 'noopener,noreferrer');
+            }
+        };
+
         return (
             <div className="modal-overlay" onClick={onClose}>
                 <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '720px' }}>
@@ -3624,11 +3710,21 @@
                                 <button className="btn btn-success" style={{ flex: 1, minWidth: '140px' }} onClick={handleShare}>
                                     <IconSVG.Share2 /> Compartir
                                 </button>
+                                {type === 'collection' && (
+                                    <button className="btn btn-success" style={{ flex: 1, minWidth: '140px', background: '#25D366', borderColor: '#25D366' }} onClick={handleWhatsApp} disabled={!payload.clientPhone} title={payload.clientPhone ? 'Descargar y abrir el chat del cliente' : 'Agrega el teléfono del cliente'}>
+                                        WhatsApp
+                                    </button>
+                                )}
                                 <button className="btn btn-ghost" style={{ flex: 1, minWidth: '100px' }} onClick={onClose}>
                                     Volver
                                 </button>
                             </div>
 
+                            {type === 'collection' && !payload.clientPhone && (
+                                <div style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(245,158,11,0.06)', border: '1px solid rgba(245,158,11,0.2)', borderRadius: 'var(--radius-sm)', fontSize: '11px', color: 'var(--text-secondary)', lineHeight: '1.5' }}>
+                                    Agrega el número telefónico del cliente para habilitar WhatsApp.
+                                </div>
+                            )}
                             {!canShareFiles && (
                                 <div style={{
                                     marginTop: '10px',
@@ -3655,6 +3751,7 @@
         const daysLate = MoraEngine.calculateMoraDays(installment.dueDate);
         return {
             clientName: client?.fullName || 'Cliente',
+            clientPhone: client?.phone || '',
             loanNumber: loan?.loanNumber || 'N/A',
             installmentNumber: installment.number,
             remainingInstallments: Math.max(0, normalizeMoney(loan?.installmentsCount || installment.number) - installment.number + (installment.status === 'paid' ? 0 : 1)),
@@ -7939,25 +8036,27 @@
     // 19.5 COMPONENT: EDIT LOAN PAGE
     // ============================================================
 
-    const RenewLoanPage = ({ id, onNavigate, onBack }) => {
+    const RenewLoanPage = ({ id, startInstallmentNumber, onNavigate, onBack }) => {
         const { loans, installments, clients, refreshAllData, addToast, user } = useApp();
         const sourceLoan = (loans || []).find(l => l && l.id === parseInt(id));
         const client = sourceLoan ? (clients || []).find(c => c.id === sourceLoan.clientId) : null;
-        const pendingInstallments = (installments || [])
+        const availableInstallments = (installments || [])
             .filter(i => i.loanId === sourceLoan?.id && i.status !== 'paid' && i.status !== 'cancelled')
             .sort((a, b) => a.number - b.number);
+        const firstAvailable = availableInstallments[0]?.number || null;
+        const requestedStart = Number(startInstallmentNumber);
+        const initialStart = availableInstallments.some(i => i.number === requestedStart) ? requestedStart : firstAvailable;
+        const [selectedStart, setSelectedStart] = useState(initialStart);
+        const selectedInstallment = availableInstallments.find(i => i.number === Number(selectedStart));
+        const pendingInstallments = availableInstallments.filter(i => i.number >= Number(selectedStart));
         const pendingBalance = normalizeMoney(pendingInstallments.reduce((sum, i) => {
-            const remaining = getInstallmentPendingAmount(i);
-            const mora = normalizeMoney(MoraEngine.calculateMoraRemaining(i));
-            return sum + remaining + mora;
+            return sum + getInstallmentPendingAmount(i) + normalizeMoney(MoraEngine.calculateMoraRemaining(i));
         }, 0));
         const [form, setForm] = useState({
-            newCash: '',
-            interestType: 'on_principal',
+            newCash: '', interestType: 'on_principal',
             interestRate: sourceLoan?.interestRate?.toString() || '20',
             installmentsCount: sourceLoan?.installmentsCount?.toString() || '5',
-            frequency: sourceLoan?.frequency || 'monthly',
-            startDate: formatDateLocal(todayLocal()),
+            frequency: sourceLoan?.frequency || 'monthly', startDate: formatDateLocal(todayLocal()),
             dueDateType: sourceLoan?.dueDateType || 'fixed_day',
             moraType: sourceLoan?.moraType || 'percentage_daily',
             moraRate: sourceLoan?.moraRate?.toString() || '0.5'
@@ -7967,47 +8066,39 @@
         const newCash = normalizeMoney(parseFloat(form.newCash) || 0);
         const newPrincipal = normalizeMoney(pendingBalance + newCash);
 
-        if (!sourceLoan || !client) {
-            return <div style={{ padding: '40px', textAlign: 'center' }}>Préstamo o cliente no encontrado.</div>;
-        }
-        if (sourceLoan.status === 'renewed' || sourceLoan.status === 'finished' || sourceLoan.status === 'cancelled') {
-            return (
-                <div style={{ padding: '20px', paddingBottom: '120px' }}>
-                    <button onClick={onBack} className="back-btn"><IconSVG.ArrowLeft /> Volver</button>
-                    <div className="glass-card disabled" style={{ padding: '22px', textAlign: 'center' }}>
-                        Este préstamo no tiene saldo disponible para renovar.
-                    </div>
-                </div>
-            );
+        if (!sourceLoan || !client) return <div style={{ padding: '40px', textAlign: 'center' }}>Préstamo o cliente no encontrado.</div>;
+        if (sourceLoan.status === 'finished' || sourceLoan.status === 'cancelled' || !selectedInstallment) {
+            return <div style={{ padding: '20px', paddingBottom: '120px' }}><button onClick={onBack} className="back-btn"><IconSVG.ArrowLeft /> Volver</button><div className="glass-card disabled" style={{ padding: '22px', textAlign: 'center' }}>Este préstamo no tiene cuotas disponibles para renovar.</div></div>;
         }
 
         const handleRenew = async () => {
-            if (pendingBalance <= 0) { addToast('Este préstamo no tiene saldo pendiente para unificar.', 'error'); return; }
+            if (!selectedInstallment || pendingInstallments.length === 0) { addToast('Selecciona una cuota pendiente.', 'error'); return; }
+            if (pendingBalance <= 0) { addToast('No hay saldo pendiente desde la cuota seleccionada.', 'error'); return; }
             if (newCash <= 0) { addToast('Ingresa el dinero nuevo que recibirá el cliente.', 'error'); return; }
-            const rate = parseFloat(form.interestRate);
-            const count = parseInt(form.installmentsCount);
-            const moraRate = parseFloat(form.moraRate);
-            if (!isFinite(rate) || rate < 0 || rate > 1000 || !isFinite(count) || count < 1 || count > 120 || !isFinite(moraRate) || moraRate < 0) {
-                addToast('Revisa tasa, número de cuotas y mora.', 'error'); return;
-            }
+            const rate = parseFloat(form.interestRate), count = parseInt(form.installmentsCount), moraRate = parseFloat(form.moraRate);
+            if (!isFinite(rate) || rate < 0 || rate > 1000 || !isFinite(count) || count < 1 || count > 120 || !isFinite(moraRate) || moraRate < 0) { addToast('Revisa tasa, número de cuotas y mora.', 'error'); return; }
             if (!form.startDate) { addToast('La fecha de inicio es obligatoria.', 'error'); return; }
             let interestResult, scheduleDates;
             try {
                 interestResult = InterestEngine.calculate({ principal: newPrincipal, rate, count, type: form.interestType });
                 scheduleDates = ScheduleEngine.generate({ startDate: form.startDate, frequency: form.frequency, count, dueDateType: form.dueDateType });
             } catch (err) { addToast(err.message || 'No se pudo calcular la renovación.', 'error'); return; }
-            const total = normalizeMoney(interestResult.totalRepayment);
-            const oldId = sourceLoan.id;
-            const now = new Date().toISOString();
+            const total = normalizeMoney(interestResult.totalRepayment), oldId = sourceLoan.id, now = new Date().toISOString();
             const newLoanNumber = `LW-${Date.now().toString(36).toUpperCase()}`;
+            const transfersAllPending = availableInstallments.every(i => i.number >= Number(selectedStart));
+            const previousStatus = sourceLoan.status;
             const newLoan = {
                 userId: user.id, clientId: client.id, loanNumber: newLoanNumber,
                 principal: newPrincipal, interestType: form.interestType, interestRate: normalizeMoney(rate),
                 installmentsCount: count, frequency: form.frequency, startDate: form.startDate,
                 dueDateType: form.dueDateType, moraType: form.moraType, moraRate: normalizeMoney(moraRate),
                 status: 'active', totalRepayment: total, totalPaid: 0, currentBalance: total, progress: 0,
-                renewedFromLoanId: oldId, refinancedAmount: pendingBalance, newCashAmount: newCash,
-                renewalType: 'saldo_pendiente_mas_dinero_nuevo', createdAt: now, updatedAt: now
+                renewedFromLoanId: oldId, renewedFromInstallmentNumber: Number(selectedStart),
+                renewedFromPreviousStatus: previousStatus,
+                renewedFromPreviousCurrentBalance: sourceLoan.currentBalance,
+                renewedFromPreviousTotalPaid: sourceLoan.totalPaid,
+                refinancedAmount: pendingBalance, newCashAmount: newCash,
+                renewalType: 'saldo_desde_cuota_mas_dinero_nuevo', createdAt: now, updatedAt: now
             };
             const rows = scheduleDates.map((date, index) => ({
                 loanId: null, number: index + 1,
@@ -8019,77 +8110,55 @@
             }));
             setSaving(true);
             try {
-                await initDatabase();
-                let newLoanId;
+                await initDatabase(); let newLoanId;
                 await db.transaction('rw', db.loans, db.installments, db.capitalMovements, db.auditLog, async () => {
                     newLoanId = await db.loans.add(newLoan);
                     await db.installments.bulkAdd(rows.map(row => ({ ...row, loanId: newLoanId })));
-                    // Solo el dinero nuevo sale de caja; el saldo anterior se traslada contablemente.
-                    await db.capitalMovements.add({
-                        userId: user.id, type: 'loan', amount: newCash, date: form.startDate,
-                        description: `Dinero nuevo renovación ${newLoanNumber} - ${client.fullName}`,
-                        referenceType: 'loan', referenceId: newLoanId, createdAt: now
+                    await db.capitalMovements.add({ userId: user.id, type: 'loan', amount: newCash, date: form.startDate, description: `Dinero nuevo renovación ${newLoanNumber} - ${client.fullName}`, referenceType: 'loan', referenceId: newLoanId, createdAt: now });
+                    const previousInstallments = availableInstallments.filter(i => i.number < Number(selectedStart));
+                    const remainingOnOldLoan = normalizeMoney(previousInstallments.reduce((sum, i) => sum + getInstallmentPendingAmount(i) + normalizeMoney(MoraEngine.calculateMoraRemaining(i)), 0));
+                    await db.loans.update(oldId, transfersAllPending ? {
+                        status: 'renewed', renewedToLoanId: newLoanId, renewedAt: now, refinancedIntoAmount: pendingBalance,
+                        currentBalance: 0, updatedAt: now
+                    } : {
+                        status: previousInstallments.some(i => i.status === 'overdue') ? 'overdue' : 'active',
+                        currentBalance: remainingOnOldLoan, updatedAt: now
                     });
-                    await db.loans.update(oldId, {
-                        status: 'renewed', renewedToLoanId: newLoanId, renewedAt: now,
-                        refinancedIntoAmount: pendingBalance, updatedAt: now
-                    });
-                    // Las cuotas no pagadas quedan canceladas en el préstamo histórico porque su saldo fue trasladado.
-                    await db.installments.bulkPut(pendingInstallments.map(i => ({
-                        ...i, status: 'cancelled', remainingAmount: 0, moraRemaining: 0,
-                        transferredToLoanId: newLoanId, transferredAt: now
-                    })));
-                    await db.auditLog.add({
-                        userId: user.id, timestamp: now, entityType: 'loan', entityId: newLoanId,
-                        action: 'loan_renewed',
-                        description: `Renovación de préstamo ${sourceLoan.loanNumber || oldId}`,
-                        after: JSON.stringify({ oldLoanId: oldId, newLoanId, pendingBalance, newCash, newPrincipal, totalRepayment: total })
-                    });
+                    await db.installments.bulkPut(pendingInstallments.map(i => ({ ...i, status: 'cancelled', remainingAmount: 0, moraRemaining: 0, transferredToLoanId: newLoanId, transferredAt: now })));
+                    await db.auditLog.add({ userId: user.id, timestamp: now, entityType: 'loan', entityId: newLoanId, action: 'loan_renewed', description: `Renovación desde cuota ${selectedStart} del préstamo ${sourceLoan.loanNumber || oldId}`, after: JSON.stringify({ oldLoanId: oldId, newLoanId, selectedStart, transferredInstallments: pendingInstallments.map(i => i.number), pendingBalance, newCash, newPrincipal, totalRepayment: total }) });
                 });
-                await refreshAllData();
-                addToast('Préstamo renovado y saldo unificado correctamente.', 'success');
-                onNavigate('loanDetail', newLoanId);
-            } catch (err) {
-                console.error('[RENEW LOAN ERROR]', err);
-                addToast('No se pudo renovar: ' + (err.message || 'error inesperado'), 'error');
-            } finally { setSaving(false); }
+                await refreshAllData(); addToast(`Renovación desde la cuota ${selectedStart} realizada correctamente.`, 'success'); onNavigate('loanDetail', newLoanId);
+            } catch (err) { console.error('[RENEW LOAN ERROR]', err); addToast('No se pudo renovar: ' + (err.message || 'error inesperado'), 'error'); }
+            finally { setSaving(false); }
         };
-
         return (
             <div style={{ padding: '20px', paddingBottom: '120px' }}>
                 <button onClick={onBack} className="back-btn"><IconSVG.ArrowLeft /> Volver</button>
-                <div style={{ fontSize: '24px', fontWeight: '700', marginBottom: '4px' }}>Renovar / unificar préstamo</div>
+                <div style={{ fontSize: '24px', fontWeight: '700', marginBottom: '4px' }}>Renovar / unificar desde una cuota</div>
                 <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '16px' }}>{client.fullName} · Préstamo #{sourceLoan.loanNumber || sourceLoan.id}</div>
-                <div className="glass-card disabled" style={{ padding: '16px', marginBottom: '14px', borderColor: 'rgba(245,158,11,0.25)' }}>
-                    <div className="financial-detail-row"><span>Saldo pendiente que se traslada</span><strong style={{ color: 'var(--warning)' }}>{formatCurrency(pendingBalance)}</strong></div>
-                    <div className="financial-detail-row"><span>Dinero nuevo para el cliente</span><strong style={{ color: 'var(--success)' }}>{formatCurrency(newCash)}</strong></div>
-                    <div className="financial-detail-row total"><span>Nuevo capital unificado</span><strong style={{ color: 'var(--accent-light)' }}>{formatCurrency(newPrincipal)}</strong></div>
-                    <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px' }}>Las cuotas ya pagadas no se modifican. Solo se traslada el saldo pendiente.</div>
+                <div className="glass-card" style={{ padding: '16px', marginBottom: '14px' }}>
+                    <label style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>Iniciar renovación desde</label>
+                    <select className="glass-input" value={selectedStart || ''} onChange={e => setSelectedStart(Number(e.target.value))}>
+                        {availableInstallments.map(i => <option key={i.id} value={i.number}>Cuota {i.number} · vence {formatDate(i.dueDate)} · saldo {formatCurrency(getInstallmentPendingAmount(i) + MoraEngine.calculateMoraRemaining(i))}</option>)}
+                    </select>
+                    <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '8px' }}>Se trasladará esta cuota y todas las posteriores pendientes. Las cuotas anteriores no se modifican.</div>
                 </div>
-                <div className="glass-card disabled" style={{ padding: '18px', display: 'flex', flexDirection: 'column', gap: '11px' }}>
-                    <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Dinero nuevo que recibirá el cliente *</label><input type="number" value={form.newCash} onChange={e => uf('newCash', e.target.value)} className="glass-input" placeholder="Ej: 500000" /></div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                        <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Tasa (%)</label><input type="number" value={form.interestRate} onChange={e => uf('interestRate', e.target.value)} className="glass-input" /></div>
-                        <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Número de cuotas</label><input type="number" value={form.installmentsCount} onChange={e => uf('installmentsCount', e.target.value)} className="glass-input" /></div>
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                        <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Frecuencia</label><select value={form.frequency} onChange={e => uf('frequency', e.target.value)} className="glass-input"><option value="daily">Diaria</option><option value="weekly">Semanal</option><option value="biweekly">Quincenal</option><option value="monthly">Mensual</option></select></div>
-                        <div><label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Fecha inicio</label><input type="date" value={form.startDate} onChange={e => uf('startDate', e.target.value)} className="glass-input" /></div>
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                        <select value={form.moraType} onChange={e => uf('moraType', e.target.value)} className="glass-input"><option value="percentage_daily">% diario</option><option value="percentage_weekly">% semanal</option><option value="percentage_monthly">% mensual</option><option value="fixed_daily">Fijo/día</option><option value="fixed_period">Fijo/período</option></select>
-                        <input type="number" value={form.moraRate} onChange={e => uf('moraRate', e.target.value)} className="glass-input" placeholder="Tasa mora" step="0.01" />
-                    </div>
-                    <button className="btn btn-warning" style={{ width: '100%', marginTop: '5px' }} onClick={handleRenew} disabled={saving || newCash <= 0}>{saving ? <span className="spinner" style={{ width: '18px', height: '18px' }} /> : 'Confirmar renovación'}</button>
+                <div className="glass-card disabled" style={{ padding: '16px', marginBottom: '14px', borderColor: 'rgba(245,158,11,0.25)' }}>
+                    <div className="financial-detail-row"><span>Saldo desde cuota {selectedStart}</span><strong style={{ color: 'var(--warning)' }}>{formatCurrency(pendingBalance)}</strong></div>
+                    <div className="financial-detail-row"><span>Dinero nuevo para el cliente</span><strong style={{ color: 'var(--success)' }}>{formatCurrency(newCash)}</strong></div>
+                    <div className="financial-detail-row total"><span>Nuevo capital unificado</span><strong>{formatCurrency(newPrincipal)}</strong></div>
+                </div>
+                <div className="glass-card" style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <label>Dinero nuevo que recibirá el cliente</label><input className="glass-input" type="number" min="0" value={form.newCash} onChange={e => uf('newCash', e.target.value)} placeholder="Ej: 500000" />
+                    <label>Tasa de interés (%)</label><input className="glass-input" type="number" min="0" value={form.interestRate} onChange={e => uf('interestRate', e.target.value)} />
+                    <label>Número de cuotas nuevas</label><input className="glass-input" type="number" min="1" value={form.installmentsCount} onChange={e => uf('installmentsCount', e.target.value)} />
+                    <label>Frecuencia</label><select className="glass-input" value={form.frequency} onChange={e => uf('frequency', e.target.value)}><option value="daily">Diaria</option><option value="weekly">Semanal</option><option value="biweekly">Quincenal</option><option value="monthly">Mensual</option></select>
+                    <label>Fecha de inicio</label><input className="glass-input" type="date" value={form.startDate} onChange={e => uf('startDate', e.target.value)} />
+                    <button className="btn btn-warning" style={{ width: '100%', marginTop: '8px' }} onClick={handleRenew} disabled={saving}>{saving ? 'Guardando...' : 'Confirmar renovación'}</button>
                 </div>
             </div>
         );
     };
-
-    // ============================================================
-    // 19.6 COMPONENT: EDIT LOAN PAGE
-    // ============================================================
-
 
     const EditLoanPage = ({ id, onNavigate, onBack }) => {
         const { loans, clients, refreshAllData, addToast, user } = useApp();
@@ -8537,10 +8606,12 @@
                     if (previousLoan) {
                         const restoredAt = new Date().toISOString();
                         await db.loans.update(previousLoan.id, {
-                            status: previousLoan.status === 'overdue' ? 'overdue' : 'active',
-                            renewedToLoanId: null,
-                            renewedAt: null,
-                            refinancedIntoAmount: null,
+                            status: loan.renewedFromPreviousStatus || (previousLoan.status === 'overdue' ? 'overdue' : 'active'),
+                            renewedToLoanId: previousLoan.renewedToLoanId === loan.id ? null : previousLoan.renewedToLoanId,
+                            renewedAt: previousLoan.renewedToLoanId === loan.id ? null : previousLoan.renewedAt,
+                            refinancedIntoAmount: previousLoan.renewedToLoanId === loan.id ? null : previousLoan.refinancedIntoAmount,
+                            currentBalance: loan.renewedFromPreviousCurrentBalance == null ? previousLoan.currentBalance : loan.renewedFromPreviousCurrentBalance,
+                            totalPaid: loan.renewedFromPreviousTotalPaid == null ? previousLoan.totalPaid : loan.renewedFromPreviousTotalPaid,
                             updatedAt: restoredAt
                         });
                         for (const oldInst of transferredPreviousInstallments) {
@@ -8836,6 +8907,12 @@
                                                 style={{ padding: '6px 12px', fontSize: '11px', minHeight: 'auto' }}>
                                                 <IconSVG.Check /> Cobrar
                                             </button>
+                                            {(loan.status === 'active' || loan.status === 'overdue') && (
+                                                <button className="btn btn-warning btn-sm" onClick={() => onNavigate('renewLoan', loan.id, inst.number)}
+                                                    style={{ padding: '6px 12px', fontSize: '11px', minHeight: 'auto' }}>
+                                                    Renovar desde aquí
+                                                </button>
+                                            )}
                                             <button className="btn btn-ghost btn-sm" onClick={() => openAbonarModal(inst)}
                                                 style={{
                                                     padding: '6px 12px', fontSize: '11px', minHeight: 'auto',
@@ -10889,6 +10966,13 @@
         const [projectionHorizon, setProjectionHorizon] = useState(30);
         const [projectionScenario, setProjectionScenario] = useState('programmed');
         const [stressRate, setStressRate] = useState(0.7);
+        const [studyRefresh, setStudyRefresh] = useState(0);
+
+        const monthlyStudy = useMemo(() => MonthlyStudyEngine.analyze({
+            clients, loans, installments, payments, expenses,
+            capitalMovements, lostDebts, recoveryMovements, lossCompensations
+        }), [clients, loans, installments, payments, expenses, capitalMovements,
+            lostDebts, recoveryMovements, lossCompensations, refreshKey, studyRefresh]);
 
         const metrics = useMemo(() => {
             return FinancialCore.compute({
@@ -10965,6 +11049,7 @@
         if (loading) return <div style={{ padding: '20px' }}>{[1, 2, 3, 4].map(i => <SkeletonCard key={i} />)}</div>;
 
         const tabs = [
+            { id: 'monthlyStudy', label: 'Estudio mensual', icon: <IconSVG.Activity /> },
             { id: 'diagnostic', label: 'Diagnóstico', icon: <IconSVG.Activity /> },
             { id: 'projection', label: 'Proyección', icon: <IconSVG.TrendingUp /> },
             { id: 'risk', label: 'Cartera', icon: <IconSVG.Users /> }
@@ -10999,6 +11084,47 @@
                     ))}
                 </div>
 
+                {activeTab === 'monthlyStudy' && (
+                    <>
+                        <div className="intel-card alert-info">
+                            <div style={{ fontSize: '12px', fontWeight: '700', color: 'var(--accent-light)', marginBottom: '8px', textTransform: 'uppercase' }}>Estudio de cierre mensual</div>
+                            <div style={{ fontSize: '13px', lineHeight: '1.65', color: 'var(--text-secondary)' }}>
+                                Comparación de <strong>{monthlyStudy.periodLabel}</strong> contra <strong>{monthlyStudy.previousLabel}</strong>. El análisis usa la fecha contable de la cuota para cobros, utilidad y caja.
+                            </div>
+                            <button className="btn btn-ghost btn-sm" style={{ marginTop: '10px' }} onClick={() => setStudyRefresh(v => v + 1)}>Actualizar estudio</button>
+                        </div>
+                        <div className="glass-card" style={{ padding: '16px', marginBottom: '12px' }}>
+                            <div style={{ fontSize: '12px', color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '8px' }}>Conclusión del mes</div>
+                            <div style={{ fontSize: '17px', fontWeight: '700', lineHeight: '1.45' }}>
+                                Este mes <span style={{ color: monthlyStudy.currentLent >= monthlyStudy.previousLent ? 'var(--success)' : 'var(--warning)' }}>{monthlyStudy.lendingVerdict}</span> y <span style={{ color: monthlyStudy.profit >= monthlyStudy.previousProfit ? 'var(--success)' : 'var(--warning)' }}>{monthlyStudy.profitVerdict}</span> que el mes anterior.
+                            </div>
+                            <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '8px' }}>Cambio prestado: {monthlyStudy.lendingChange.toFixed(1)}% · Cambio utilidad: {monthlyStudy.profitChange.toFixed(1)}%</div>
+                        </div>
+                        <div className="glass-card" style={{ padding: '16px', marginBottom: '12px' }}>
+                            <div style={{ fontSize: '12px', fontWeight: '700', marginBottom: '10px' }}>Resultados del período</div>
+                            <div className="financial-detail-row"><span>Total recogido</span><strong style={{ color: 'var(--success)' }}>{formatCurrency(monthlyStudy.currentCollected)}</strong></div>
+                            <div className="financial-detail-row"><span>Capital recuperado</span><strong>{formatCurrency(monthlyStudy.current.capitalRecuperadoPeriodo.reduce((s, p) => s + p.amount, 0))}</strong></div>
+                            <div className="financial-detail-row"><span>Intereses y mora</span><strong style={{ color: 'var(--warning-light)' }}>{formatCurrency(monthlyStudy.current.interesCobradoPeriodo.reduce((s, p) => s + p.amount, 0))}</strong></div>
+                            <div className="financial-detail-row"><span>Préstamos entregados</span><strong>{formatCurrency(monthlyStudy.currentLent)}</strong></div>
+                            <div className="financial-detail-row"><span>Gastos</span><strong style={{ color: 'var(--danger-light)' }}>{formatCurrency(monthlyStudy.expenses)}</strong></div>
+                            <div className="financial-detail-row total"><span>Ganancia realizada</span><strong style={{ color: monthlyStudy.profit >= 0 ? 'var(--success)' : 'var(--danger)' }}>{formatCurrency(monthlyStudy.profit)}</strong></div>
+                            <div className="financial-detail-row"><span>Cumplimiento de cobro</span><strong>{monthlyStudy.collectionRate.toFixed(1)}%</strong></div>
+                        </div>
+                        <div className="intel-card alert-success">
+                            <div style={{ fontSize: '12px', fontWeight: '700', color: 'var(--success)', marginBottom: '8px', textTransform: 'uppercase' }}>Monto prudente para gastar o retirar</div>
+                            <div style={{ fontSize: '28px', fontWeight: '800', color: monthlyStudy.recommendedSpend > 0 ? 'var(--success)' : 'var(--danger)' }}>{formatCurrency(monthlyStudy.recommendedSpend)}</div>
+                            <div style={{ fontSize: '12px', lineHeight: '1.55', color: 'var(--text-secondary)', marginTop: '8px' }}>
+                                Regla conservadora: solo se permite hasta el 50% de la utilidad positiva y nunca por encima de la caja disponible después de reservar {formatCurrency(monthlyStudy.minimumReserve)} para operación, cartera y nuevos préstamos.
+                            </div>
+                        </div>
+                        <div className={`intel-card ${monthlyStudy.riskLevel === 'alto' ? 'alert-danger' : monthlyStudy.riskLevel === 'medio' ? 'alert-warning' : 'alert-success'}`}>
+                            <div style={{ fontSize: '12px', fontWeight: '700', marginBottom: '8px', textTransform: 'uppercase' }}>Riesgo de descapitalización: {monthlyStudy.riskLevel}</div>
+                            {monthlyStudy.riskReasons.length > 0 ? monthlyStudy.riskReasons.map((r, i) => <div key={i} style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px' }}>• {r}</div>) : <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>No se detectaron alertas críticas con los datos registrados.</div>}
+                            <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '10px' }}>Caja después de la reserva: {formatCurrency(monthlyStudy.cashAfterReserve)} · Pérdidas pendientes: {formatCurrency(monthlyStudy.all.perdidaPendiente)} · Cartera vencida: {formatCurrency(monthlyStudy.all.carteraVencidaTotal)}</div>
+                        </div>
+                    </>
+                )}
+
                 {activeTab === 'diagnostic' && (
                     <>
                         <div className="intel-card alert-info">
@@ -11027,7 +11153,7 @@
                             <div className="explain-box">
                                 <strong>Datos utilizados:</strong> payments, installments, expenses y loans del mes en curso.
                                 <br />
-                                <strong>Regla aplicada:</strong> clasificación por paymentDate para pagos y dueDate para cuotas.
+                                <strong>Regla aplicada:</strong> clasificación contable por dueDate de la cuota; paymentDate se conserva como fecha real.
                                 <br />
                                 <strong>Limitación:</strong> solo se consideran datos locales del dispositivo.
                             </div>
@@ -12372,7 +12498,7 @@
                     case 'clients': return <ClientsPage onNavigate={navigate} onBack={goBack} />;
                     case 'clientDetail': return <ClientDetailPage id={params[0]} onNavigate={navigate} onBack={goBack} />;
                     case 'loans': return <LoansPage onNavigate={navigate} onBack={goBack} />;
-                    case 'renewLoan': return <RenewLoanPage id={params[0]} onNavigate={navigate} onBack={goBack} />;
+                    case 'renewLoan': return <RenewLoanPage id={params[0]} startInstallmentNumber={params[1]} onNavigate={navigate} onBack={goBack} />;
                     case 'createLoan': return <CreateLoanPage preselectedClientId={params[0]} simulatorData={params[1]} onNavigate={navigate} onBack={goBack} />;
                     case 'editLoan': return <EditLoanPage id={params[0]} onNavigate={navigate} onBack={goBack} />;
                     case 'loanDetail': return <LoanDetailPage id={params[0]} focusInstallmentId={params[1]} onNavigate={navigate} onBack={goBack} />;
