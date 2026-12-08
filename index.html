@@ -1,4 +1,4 @@
-         <!DOCTYPE html>
+  <!DOCTYPE html>
 <html lang="es-CO">
 <head>
     <meta charset="UTF-8">
@@ -1575,6 +1575,11 @@
             const lostDebts = safe(data?.lostDebts);
             const recoveryMovements = safe(data?.recoveryMovements);
             const lossCompensations = safe(data?.lossCompensations);
+            const saldoAperturaHistorico = normalizeMoney(
+                capitalMovements
+                    .filter(m => m.type === 'opening_balance')
+                    .reduce((s, m) => s + normalizeMoney(m.amount || 0), 0)
+            );
 
             const inPeriod = (dateStr) => {
                 if (!period) return true;
@@ -1789,6 +1794,7 @@
                 + capitalRecuperadoTotal
                 + interesCobradoTotal
                 + moraCobradaTotal
+                + saldoAperturaHistorico
                 + recuperacionDirecta
             );
 
@@ -1803,6 +1809,14 @@
                         amount: normalizeMoney(m.amount || 0), date: m.date || m.createdAt,
                         label: m.type === 'initial' ? 'Aporte inicial' : m.type === 'income' ? 'Aporte adicional' : 'Retiro de capital',
                         description: m.description || '', deletable: true
+                    });
+                }
+                if (m.type === 'opening_balance') {
+                    cashLedger.push({
+                        id: `opening-${m.id}`, sourceType: 'opening_balance', sourceId: m.id,
+                        direction: normalizeMoney(m.amount || 0) >= 0 ? 'in' : 'out',
+                        amount: Math.abs(normalizeMoney(m.amount || 0)), date: m.date || m.createdAt,
+                        label: 'Saldo de apertura histórico', description: m.description || 'Conciliación histórica', deletable: true
                     });
                 }
             }
@@ -1925,6 +1939,7 @@
             return {
                 capitalAportado,
                 capitalRetirado,
+                saldoAperturaHistorico,
                 capitalPrestadoHistorico,
                 loanDisbursements,
                 capitalColocado,
@@ -2703,6 +2718,38 @@
                     db.capitalMovements.where({ userId }).toArray(),
                     db.settings.get(userId)
                 ]);
+
+                // Conciliación única autorizada por el usuario: representa el
+                // saldo acumulado de años anteriores cuyo aporte original ya no
+                // se puede reconstruir. No modifica préstamos, cuotas ni pagos.
+                const HISTORICAL_OPENING_CASH_TARGET = 851000;
+                const hasHistoricalData = l.length > 0 || p.length > 0 || e.length > 0 || cm.length > 0;
+                if (hasHistoricalData && !cm.some(m => m.type === 'opening_balance')) {
+                    const baseMetrics = FinancialCore.compute({
+                        clients: c, loans: l, installments: i, payments: p, expenses: e,
+                        capitalMovements: cm, lostDebts: ld, recoveryMovements: rm, lossCompensations: lc
+                    }, null);
+                    const adjustment = normalizeMoney(HISTORICAL_OPENING_CASH_TARGET - baseMetrics.cajaDisponible);
+                    if (Math.abs(adjustment) > 0.01) {
+                        const now = new Date().toISOString();
+                        const openingId = await db.capitalMovements.add({
+                            userId,
+                            type: 'opening_balance',
+                            amount: adjustment,
+                            date: now,
+                            description: `Saldo de apertura histórico para conciliación de caja a ${formatCurrency(HISTORICAL_OPENING_CASH_TARGET)}`,
+                            referenceType: 'opening_balance',
+                            referenceId: null,
+                            createdAt: now
+                        });
+                        cm.push({
+                            id: openingId, userId, type: 'opening_balance', amount: adjustment,
+                            date: now,
+                            description: `Saldo de apertura histórico para conciliación de caja a ${formatCurrency(HISTORICAL_OPENING_CASH_TARGET)}`,
+                            referenceType: 'opening_balance', referenceId: null, createdAt: now
+                        });
+                    }
+                }
 
                 setExpenses(e);
                 setCapitalMovements(cm);
@@ -10734,12 +10781,14 @@
             }
             const message = item.sourceType === 'expense'
                 ? '¿Eliminar este gasto y su salida de caja?'
-                : '¿Eliminar este aporte o retiro de capital?';
+                : item.sourceType === 'opening_balance'
+                    ? '¿Eliminar este saldo de apertura histórico?'
+                    : '¿Eliminar este aporte o retiro de capital?';
             if (!window.confirm(`${message}\n\n${item.description || item.label}: ${formatCurrency(item.amount)}`)) return;
             try {
                 await initDatabase();
                 await db.transaction('rw', db.capitalMovements, db.expenses, async () => {
-                    if (item.sourceType === 'capital') {
+                    if (item.sourceType === 'capital' || item.sourceType === 'opening_balance') {
                         await db.capitalMovements.delete(item.sourceId);
                     } else if (item.sourceType === 'expense') {
                         const expense = await db.expenses.get(item.sourceId);
@@ -11082,7 +11131,7 @@
                                         <div>
                                             {expandedCard === 'cajaDisponible' && (
                                                 <div className="explain-box" style={{ marginBottom: '10px', fontSize: '11px' }}>
-                                                    Esta lista muestra las entradas y salidas registradas. La caja también resta el <strong>capital que sigue colocado</strong> en préstamos con cuotas pendientes ({formatCurrency(metrics.capitalColocado)}). Los cobros se eliminan desde el historial del préstamo para que la cuota y el saldo también se reviertan.
+                                                    Esta lista muestra las entradas y salidas registradas. La caja resta cada <strong>desembolso histórico una sola vez</strong> y suma cada cobro una sola vez. El saldo de apertura histórico representa años anteriores y no modifica préstamos ni cuotas. Los cobros se eliminan desde el historial del préstamo para que la cuota y el saldo también se reviertan.
                                                 </div>
                                             )}
                                             <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '8px', textTransform: 'uppercase' }}>
@@ -12794,3 +12843,5 @@
 </body>
 </html>
   
+         
+    
