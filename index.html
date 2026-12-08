@@ -1,4 +1,4 @@
-       <!DOCTYPE html>
+         <!DOCTYPE html>
 <html lang="es-CO">
 <head>
     <meta charset="UTF-8">
@@ -1599,6 +1599,32 @@
                 retiroRecords.reduce((s, m) => s + normalizeMoney(m.amount || 0), 0)
             );
 
+            // El desembolso sale de caja una sola vez y debe seguir restándose
+            // aunque el préstamo ya esté terminado. En una renovación, el
+            // movimiento guardado representa únicamente el dinero nuevo: el
+            // saldo refinanciado no vuelve a salir de caja.
+            const loanDisbursements = loans.map(loan => {
+                const movement = capitalMovements.find(m =>
+                    m.type === 'loan' && m.referenceType === 'loan' && String(m.referenceId) === String(loan.id)
+                );
+                const amount = movement
+                    ? normalizeMoney(movement.amount || 0)
+                    : normalizeMoney(loan.newCashAmount || loan.principal || 0);
+                const client = clients.find(c => c.id === loan.clientId);
+                return {
+                    loanId: loan.id,
+                    loanNumber: loan.loanNumber,
+                    clientName: client?.fullName || 'Cliente',
+                    amount,
+                    date: movement?.date || loan.startDate || loan.createdAt,
+                    description: movement?.description || `Desembolso préstamo ${loan.loanNumber || loan.id}`,
+                    fromMovement: !!movement
+                };
+            }).filter(d => d.amount > 0);
+            const capitalPrestadoHistorico = normalizeMoney(
+                loanDisbursements.reduce((s, d) => s + d.amount, 0)
+            );
+
             // La caja no debe depender únicamente de loan.status: una versión
             // anterior podía dejar un préstamo en "finished" aunque, después de
             // borrar un cobro, todavía tuviera una cuota pendiente. En ese caso
@@ -1758,7 +1784,7 @@
             const cajaDisponible = normalizeMoney(
                 capitalAportado
                 - capitalRetirado
-                - capitalColocado
+                - capitalPrestadoHistorico
                 - gastosTotal
                 + capitalRecuperadoTotal
                 + interesCobradoTotal
@@ -1779,6 +1805,14 @@
                         description: m.description || '', deletable: true
                     });
                 }
+            }
+            for (const d of loanDisbursements) {
+                cashLedger.push({
+                    id: `loan-${d.loanId}`, sourceType: 'loan', sourceId: d.loanId,
+                    direction: 'out', amount: d.amount, date: d.date,
+                    label: 'Desembolso de préstamo', description: `${d.description} · ${d.clientName}`,
+                    deletable: false
+                });
             }
             for (const p of payments) {
                 const amount = normalizeMoney(p.amount || 0);
@@ -1854,9 +1888,9 @@
                         entradas += normalizeMoney(r.capitalRecovered || r.amount || 0);
                     }
                 }
-                for (const l of loans) {
-                    if (inPeriod(l.startDate)) {
-                        salidas += normalizeMoney(l.principal || 0);
+                for (const d of loanDisbursements) {
+                    if (inPeriod(d.date)) {
+                        salidas += normalizeMoney(d.amount || 0);
                     }
                 }
                 for (const m of capitalMovements) {
@@ -1869,9 +1903,9 @@
 
             let capitalEntregadoPeriodo = 0;
             if (period) {
-                for (const l of loans) {
-                    if (inPeriod(l.startDate)) {
-                        capitalEntregadoPeriodo += normalizeMoney(l.principal || 0);
+                for (const d of loanDisbursements) {
+                    if (inPeriod(d.date)) {
+                        capitalEntregadoPeriodo += normalizeMoney(d.amount || 0);
                     }
                 }
             }
@@ -1891,6 +1925,8 @@
             return {
                 capitalAportado,
                 capitalRetirado,
+                capitalPrestadoHistorico,
+                loanDisbursements,
                 capitalColocado,
                 capitalColocadoDetail,
                 capitalRecuperadoTotal,
@@ -6637,7 +6673,7 @@
                                 <span style={{ fontSize: '10px', color: 'var(--text-muted)', textTransform: 'uppercase' }}>
                                     Caja disponible
                                 </span>
-                                <InfoTooltip text="Dinero real en caja: aportado − colocado − gastos + recuperado + intereses + mora + recuperaciones directas. NO incluye capital prestado pendiente." />
+                                <InfoTooltip text="Dinero real en caja: aportes − retiros − desembolsos históricos − gastos + cobros + recuperaciones. Cada préstamo sale de caja una sola vez; cobrar una cuota solo suma el cobro." />
                             </div>
                             <AnimatedNumber value={metrics.cajaDisponible}
                                 style={{
@@ -7863,6 +7899,32 @@
 
         const uf = (f, v) => setForm(p => ({ ...p, [f]: v }));
 
+        const simulation = useMemo(() => {
+            const principal = parseFloat(form.principal);
+            const rate = parseFloat(form.interestRate);
+            const count = parseInt(form.installmentsCount);
+            if (!isFinite(principal) || principal <= 0 || !isFinite(rate) || rate < 0 ||
+                !isFinite(count) || count < 1 || count > 120 || !form.startDate) return null;
+            try {
+                const result = InterestEngine.calculate({ principal, rate, count, type: form.interestType });
+                const schedule = ScheduleEngine.generate({
+                    startDate: form.startDate, frequency: form.frequency,
+                    count, dueDateType: form.dueDateType
+                });
+                if (!result || !Array.isArray(result.details) || schedule.length !== count) return null;
+                return {
+                    principal: normalizeMoney(principal),
+                    totalInterest: normalizeMoney(result.totalInterest || 0),
+                    totalRepayment: normalizeMoney(result.totalRepayment || 0),
+                    installmentCount: count,
+                    details: result.details.map((detail, index) => ({ ...detail, dueDate: schedule[index] }))
+                };
+            } catch (err) {
+                return null;
+            }
+        }, [form.principal, form.interestRate, form.installmentsCount, form.interestType,
+            form.frequency, form.startDate, form.dueDateType]);
+
         const handleCreate = async () => {
             if (!form.clientId) { addToast('Selecciona un cliente.', 'error'); return; }
             const clientIdNum = parseInt(form.clientId);
@@ -8086,6 +8148,29 @@
                         <input type="number" value={form.moraRate} onChange={e => uf('moraRate', e.target.value)}
                             className="glass-input" placeholder="Tasa" step="0.01" />
                     </div>
+                    {simulation && (
+                        <div style={{ marginTop: '6px', padding: '14px', borderRadius: '14px', background: 'linear-gradient(135deg, rgba(99,102,241,0.12), rgba(16,185,129,0.06))', border: '1px solid rgba(129,140,248,0.28)' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                                <div style={{ fontSize: '14px', fontWeight: '800', color: 'var(--accent-light)' }}>Simulación del préstamo</div>
+                                <span className="badge badge-info">Vista previa</span>
+                            </div>
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px', marginBottom: '12px' }}>
+                                <div style={{ padding: '8px', background: 'rgba(0,0,0,0.16)', borderRadius: '9px' }}><div style={{ fontSize: '9px', color: 'var(--text-muted)' }}>CAPITAL</div><div style={{ fontSize: '13px', fontWeight: '800' }}>{formatCurrency(simulation.principal)}</div></div>
+                                <div style={{ padding: '8px', background: 'rgba(0,0,0,0.16)', borderRadius: '9px' }}><div style={{ fontSize: '9px', color: 'var(--text-muted)' }}>INTERÉS</div><div style={{ fontSize: '13px', fontWeight: '800', color: 'var(--warning-light)' }}>{formatCurrency(simulation.totalInterest)}</div></div>
+                                <div style={{ padding: '8px', background: 'rgba(0,0,0,0.16)', borderRadius: '9px' }}><div style={{ fontSize: '9px', color: 'var(--text-muted)' }}>TOTAL</div><div style={{ fontSize: '13px', fontWeight: '800', color: 'var(--success)' }}>{formatCurrency(simulation.totalRepayment)}</div></div>
+                            </div>
+                            <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '7px' }}>Plan de {simulation.installmentCount} cuotas · La mora no está incluida y solo se calcula si hay atraso.</div>
+                            <div style={{ maxHeight: '230px', overflowY: 'auto', borderTop: '1px solid rgba(255,255,255,0.08)' }}>
+                                {simulation.details.map((detail, index) => (
+                                    <div key={index} style={{ display: 'grid', gridTemplateColumns: '32px 1fr auto', gap: '8px', alignItems: 'center', padding: '9px 0', borderBottom: '1px solid rgba(255,255,255,0.06)', fontSize: '11px' }}>
+                                        <strong style={{ color: 'var(--accent-light)' }}>#{index + 1}</strong>
+                                        <div><div style={{ fontWeight: '600' }}>{formatDate(detail.dueDate)}</div><div style={{ color: 'var(--text-muted)', marginTop: '2px' }}>Capital {formatCurrency(detail.principal)} · Interés {formatCurrency(detail.interest)}</div></div>
+                                        <strong style={{ color: 'var(--success)' }}>{formatCurrency(detail.total)}</strong>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
                     <button className="btn btn-success" style={{ width: '100%', marginTop: '8px' }} onClick={handleCreate}
                         disabled={saving || !form.clientId || !form.principal || !form.interestRate || !form.installmentsCount}>
                         {saving ? <span className="spinner" style={{ width: '18px', height: '18px' }}></span> :
@@ -10684,7 +10769,7 @@
                 label: 'Caja disponible',
                 value: metrics.cajaDisponible,
                 color: metrics.cajaDisponible >= 0 ? 'var(--success)' : 'var(--danger)',
-                explain: 'Dinero REAL en caja: aportes − retiros − capital que sigue colocado − gastos + cobros + recuperaciones. El detalle muestra el origen de cada entrada y salida.',
+                explain: 'Dinero REAL en caja: aportes − retiros − desembolsos históricos − gastos + cobros + recuperaciones. Cada préstamo se resta una sola vez y el detalle muestra su origen.',
                 detail: metrics.cashLedger
             },
             {
