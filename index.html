@@ -1,4 +1,4 @@
-     <!DOCTYPE html>
+       <!DOCTYPE html>
 <html lang="es-CO">
 <head>
     <meta charset="UTF-8">
@@ -1599,9 +1599,15 @@
                 retiroRecords.reduce((s, m) => s + normalizeMoney(m.amount || 0), 0)
             );
 
-            const activeLoans = loans.filter(l =>
-                l.status === 'active' || l.status === 'overdue'
-            );
+            // La caja no debe depender únicamente de loan.status: una versión
+            // anterior podía dejar un préstamo en "finished" aunque, después de
+            // borrar un cobro, todavía tuviera una cuota pendiente. En ese caso
+            // se inflaba la caja por el capital que seguía en la calle.
+            const activeLoans = loans.filter(l => {
+                if (l.status === 'lost' || l.status === 'cancelled' || l.status === 'renewed') return false;
+                const loanInsts = installments.filter(i => i.loanId === l.id && i.status !== 'paid' && i.status !== 'cancelled');
+                return (l.status === 'active' || l.status === 'overdue') || loanInsts.some(i => normalizeMoney(i.remainingAmount || i.totalAmount || 0) > 0.01);
+            });
             const capitalColocado = normalizeMoney(
                 activeLoans.reduce((s, l) => s + normalizeMoney(l.principal || 0), 0)
             );
@@ -1760,6 +1766,51 @@
                 + recuperacionDirecta
             );
 
+            // Libro de caja: cada componente que participa directamente en la
+            // fórmula queda visible para poder rastrear un valor inesperado.
+            const cashLedger = [];
+            for (const m of capitalMovements) {
+                if (m.type === 'initial' || m.type === 'income' || m.type === 'withdrawal') {
+                    cashLedger.push({
+                        id: `capital-${m.id}`, sourceType: 'capital', sourceId: m.id,
+                        direction: m.type === 'withdrawal' ? 'out' : 'in',
+                        amount: normalizeMoney(m.amount || 0), date: m.date || m.createdAt,
+                        label: m.type === 'initial' ? 'Aporte inicial' : m.type === 'income' ? 'Aporte adicional' : 'Retiro de capital',
+                        description: m.description || '', deletable: true
+                    });
+                }
+            }
+            for (const p of payments) {
+                const amount = normalizeMoney(p.amount || 0);
+                if (amount <= 0) continue;
+                const client = clients.find(c => c.id === p.clientId);
+                cashLedger.push({
+                    id: `payment-${p.id}`, sourceType: 'payment', sourceId: p.id,
+                    direction: 'in', amount, date: getPaymentAccountingDate(p, installments) || p.paymentDate || p.createdAt,
+                    label: 'Cobro de cliente', description: client?.fullName || 'Cliente', deletable: false
+                });
+            }
+            for (const e of expenses) {
+                const amount = normalizeMoney(e.amount || 0);
+                if (amount <= 0) continue;
+                cashLedger.push({
+                    id: `expense-${e.id}`, sourceType: 'expense', sourceId: e.id,
+                    direction: 'out', amount, date: e.date || e.createdAt,
+                    label: 'Gasto', description: e.description || e.category || 'Gasto registrado',
+                    deletable: true
+                });
+            }
+            for (const r of recoveryMovements) {
+                const amount = normalizeMoney(r.capitalRecovered || r.amount || 0);
+                if (amount <= 0) continue;
+                cashLedger.push({
+                    id: `recovery-${r.id}`, sourceType: 'recovery', sourceId: r.id,
+                    direction: 'in', amount, date: r.recoveryDate || r.createdAt,
+                    label: 'Recuperación de pérdida', description: r.note || 'Recuperación directa', deletable: false
+                });
+            }
+            cashLedger.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
+
             const utilidadNetaRealizada = normalizeMoney(
                 interesCobradoTotal
                 + moraCobradaTotal
@@ -1860,6 +1911,7 @@
                 recuperadoTotalPerdidas,
                 perdidaPendiente,
                 cajaDisponible,
+                cashLedger,
                 utilidadNetaRealizada,
 
                 flujoNeto,
@@ -5202,8 +5254,20 @@
                     const currentBalance = normalizeMoney(Math.max(0, (loan.totalRepayment || 0) - totalPaid));
                     const progress = loan.totalRepayment > 0 ? normalizeMoney((totalPaid / loan.totalRepayment) * 100) : 0;
 
+                    // Al eliminar el último cobro de un préstamo finalizado, el préstamo
+                    // debe volver a reflejar el estado real de sus cuotas. Antes solo se
+                    // restauraba el saldo, dejando status='finished' guardado en la DB.
+                    const loanInstallments = await db.installments.where({ loanId: loan.id }).toArray();
+                    const activeInstallments = loanInstallments.filter(i => i.status !== 'cancelled');
+                    const allPaid = activeInstallments.length > 0 && activeInstallments.every(i => i.status === 'paid');
+                    const hasOverdue = activeInstallments.some(i => i.status === 'overdue');
+                    const recalculatedStatus = allPaid
+                        ? 'finished'
+                        : (hasOverdue ? 'overdue' : 'active');
+
                     await db.loans.update(loan.id, {
                         totalPaid, currentBalance, progress,
+                        status: recalculatedStatus,
                         updatedAt: new Date().toISOString()
                     });
 
@@ -6567,7 +6631,7 @@
                         <InfoTooltip text="Todos los indicadores se calculan con FinancialCore. Cada uno usa su propia fórmula contable. Toca el ícono ? de cada tarjeta para ver el detalle." />
                     </div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                        <div className="glass-card" style={{ padding: '14px' }} onClick={() => onNavigate('finance')}>
+                        <div className="glass-card" style={{ padding: '14px' }} onClick={() => onNavigate('moneyMap')}>
                             <div className="flex-center gap-1 mb-1">
                                 <IconSVG.Wallet />
                                 <span style={{ fontSize: '10px', color: 'var(--text-muted)', textTransform: 'uppercase' }}>
@@ -10556,13 +10620,13 @@
         const {
             clients, loans, installments, payments, expenses,
             capitalMovements, lostDebts, recoveryMovements, lossCompensations,
-            loading, refreshKey
+            loading, refreshKey, refreshAllData, addToast
         } = useApp();
 
         const [periodKey, setPeriodKey] = useState('month');
         const [customStart, setCustomStart] = useState(formatDateLocal(todayLocal()));
         const [customEnd, setCustomEnd] = useState(formatDateLocal(todayLocal()));
-        const [expandedCard, setExpandedCard] = useState(null);
+        const [expandedCard, setExpandedCard] = useState('cajaDisponible');
 
         const period = useMemo(() => {
             return FinancialCore.buildPeriod(periodKey, customStart, customEnd);
@@ -10578,6 +10642,34 @@
 
         const periodLabel = FinancialCore.periodLabel(periodKey);
 
+        const handleDeleteCashItem = async (item) => {
+            if (!item?.deletable) {
+                addToast('Este movimiento debe eliminarse desde su registro original para conservar la trazabilidad.', 'error');
+                return;
+            }
+            const message = item.sourceType === 'expense'
+                ? '¿Eliminar este gasto y su salida de caja?'
+                : '¿Eliminar este aporte o retiro de capital?';
+            if (!window.confirm(`${message}\n\n${item.description || item.label}: ${formatCurrency(item.amount)}`)) return;
+            try {
+                await initDatabase();
+                await db.transaction('rw', db.capitalMovements, db.expenses, async () => {
+                    if (item.sourceType === 'capital') {
+                        await db.capitalMovements.delete(item.sourceId);
+                    } else if (item.sourceType === 'expense') {
+                        const expense = await db.expenses.get(item.sourceId);
+                        if (expense?.capitalMovementId) await db.capitalMovements.delete(expense.capitalMovementId);
+                        await db.expenses.delete(item.sourceId);
+                    }
+                });
+                await refreshAllData();
+                addToast('Registro de caja eliminado', 'success');
+            } catch (err) {
+                console.error('[CASH LEDGER DELETE ERROR]', err);
+                addToast('No se pudo eliminar el registro de caja', 'error');
+            }
+        };
+
         const cards = [
             {
                 id: 'capitalAportado',
@@ -10592,8 +10684,8 @@
                 label: 'Caja disponible',
                 value: metrics.cajaDisponible,
                 color: metrics.cajaDisponible >= 0 ? 'var(--success)' : 'var(--danger)',
-                explain: 'Dinero REAL en caja: aportado − colocado − gastos + recuperado + intereses + mora + recuperaciones directas de pérdida. NO incluye dinero prestado pendiente.',
-                detail: null
+                explain: 'Dinero REAL en caja: aportes − retiros − capital que sigue colocado − gastos + cobros + recuperaciones. El detalle muestra el origen de cada entrada y salida.',
+                detail: metrics.cashLedger
             },
             {
                 id: 'capitalColocado',
@@ -10903,6 +10995,11 @@
                                 if (Array.isArray(detail)) {
                                     return (
                                         <div>
+                                            {expandedCard === 'cajaDisponible' && (
+                                                <div className="explain-box" style={{ marginBottom: '10px', fontSize: '11px' }}>
+                                                    Esta lista muestra las entradas y salidas registradas. La caja también resta el <strong>capital que sigue colocado</strong> en préstamos con cuotas pendientes ({formatCurrency(metrics.capitalColocado)}). Los cobros se eliminan desde el historial del préstamo para que la cuota y el saldo también se reviertan.
+                                                </div>
+                                            )}
                                             <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '8px', textTransform: 'uppercase' }}>
                                                 {detail.length} registro(s) en el período
                                             </div>
@@ -10915,19 +11012,31 @@
                                                 }}>
                                                     <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '2px' }}>
                                                         <span style={{ fontWeight: '500' }}>
-                                                            {d.clientName || d.description || d.category || 'Registro'}
+                                                            {d.label || d.clientName || d.description || d.category || 'Registro'}
                                                         </span>
-                                                        <span style={{ fontWeight: '700', color: 'var(--accent-light)' }}>
-                                                            {formatCurrency(d.amount || d.amountDue || d.principal || 0)}
+                                                        <span style={{ fontWeight: '700', color: d.direction === 'out' ? 'var(--danger)' : 'var(--success)' }}>
+                                                            {d.direction === 'out' ? '− ' : '+ '}{formatCurrency(d.amount || d.amountDue || d.principal || 0)}
                                                         </span>
                                                     </div>
                                                     <div style={{ fontSize: '10px', color: 'var(--text-muted)' }}>
-                                                        {d.date ? formatDate(d.date) : ''}
+                                                        {d.description || d.clientName || ''}
+                                                        {d.date ? ` · ${formatDate(d.date)}` : ''}
                                                         {d.dueDate ? ` · Vence ${formatDate(d.dueDate)}` : ''}
                                                         {d.daysLate ? ` · ${d.daysLate} días` : ''}
                                                         {d.loanNumber ? ` · #${d.loanNumber}` : ''}
-                                                        {d.installmentNumber ? ` Cuota ${d.installmentNumber}` : ''}
+                                                        {d.installmentNumber ? ` · Cuota ${d.installmentNumber}` : ''}
                                                     </div>
+                                                    {d.sourceType === 'payment' && (
+                                                        <div style={{ marginTop: '7px', fontSize: '10px', color: 'var(--text-muted)' }}>
+                                                            Para eliminarlo, abre el cobro original. Así también se restaura la cuota y el estado del préstamo.
+                                                        </div>
+                                                    )}
+                                                    {d.deletable && (
+                                                        <button className="btn btn-ghost btn-xs" style={{ marginTop: '7px', color: 'var(--danger)' }}
+                                                            onClick={() => handleDeleteCashItem(d)}>
+                                                            Eliminar registro
+                                                        </button>
+                                                    )}
                                                 </div>
                                             ))}
                                             {detail.length > 50 && (
